@@ -4,6 +4,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
+import regras
 from database import get_db
 from models import Sala, Jogador, PossePropriedade, Propriedade, HistoricoPartida, Transacao
 from schemas import (
@@ -37,6 +38,7 @@ def _sala_info(sala: Sala) -> dict:
         "link_token": sala.link_token,
         "status": sala.status,
         "versao_jogo": sala.versao_jogo,
+        # Sem uso: só para celulares com a tela antiga aberta, que travam as casas se o campo faltar
         "casas_disponiveis": sala.casas_disponiveis,
         "hoteis_disponiveis": sala.hoteis_disponiveis,
         "host_jogador_id": sala.host_jogador_id,
@@ -51,24 +53,66 @@ def _sala_info(sala: Sala) -> dict:
             for j in sorted(sala.jogadores, key=lambda x: x.ordem_entrada)
             if j.status != "expulso"
         ],
+        # Quem saiu ou foi expulso: o host ainda precisa enxergar o que ficou com essas pessoas
+        "fora": [
+            {"id": j.id, "nome": j.nome, "saldo": j.saldo, "status": j.status, "ordem_entrada": j.ordem_entrada}
+            for j in sala.jogadores
+            if j.status == "expulso"
+        ],
+    }
+
+
+def _sessao(sala: Sala, jogador: Jogador) -> dict:
+    """Resposta para o próprio jogador, a única que leva o session_token."""
+    return {
+        "sala": _sala_info(sala),
+        "jogador": {
+            "id": jogador.id,
+            "nome": jogador.nome,
+            "saldo": jogador.saldo,
+            "status": jogador.status,
+            "ordem_entrada": jogador.ordem_entrada,
+            "session_token": jogador.session_token,
+        },
     }
 
 
 def _criar_jogador(db: Session, sala: Sala, nome: str) -> Jogador:
-    ativos = [j for j in sala.jogadores if j.status != "expulso"]
-    if len(ativos) >= 8:
-        raise HTTPException(status_code=400, detail="Sala cheia (máximo 8 jogadores)")
+    nome = nome.strip()
+    if not nome:
+        raise HTTPException(status_code=400, detail="Preencha o seu apelido")
+    erro = regras.erro_vaga(sala, nome)
+    if erro:
+        raise HTTPException(status_code=409, detail=erro)
     saldo_inicial = SALDO_INICIAL.get(sala.versao_jogo, 1_500_000)
     jogador = Jogador(
         sala_id=sala.id,
         nome=nome,
         saldo=saldo_inicial,
         status="ativo",
-        ordem_entrada=len(ativos),
+        ordem_entrada=len([j for j in sala.jogadores if j.status != "expulso"]),
     )
     db.add(jogador)
     db.flush()
     return jogador
+
+
+def _entrar(db: Session, sala: Sala, nome: str, session_token: Optional[str]) -> dict:
+    """Quem já tem sessão nesta sala volta ao próprio jogador; os demais entram como novos."""
+    jogador = None
+    if session_token:
+        jogador = db.query(Jogador).filter(
+            Jogador.session_token == session_token,
+            Jogador.sala_id == sala.id,
+            Jogador.status != "expulso",
+        ).first()
+    if not jogador:
+        jogador = _criar_jogador(db, sala, nome)
+    db.commit()
+    db.refresh(sala)
+    db.refresh(jogador)
+
+    return _sessao(sala, jogador)
 
 
 # ── Criar sala ────────────────────────────────────────────────────────────
@@ -90,17 +134,7 @@ def criar_sala(body: SalaCreate, db: Session = Depends(get_db)):
     db.refresh(sala)
     db.refresh(jogador)
 
-    return {
-        "sala": _sala_info(sala),
-        "jogador": {
-            "id": jogador.id,
-            "nome": jogador.nome,
-            "saldo": jogador.saldo,
-            "status": jogador.status,
-            "ordem_entrada": jogador.ordem_entrada,
-            "session_token": jogador.session_token,
-        },
-    }
+    return _sessao(sala, jogador)
 
 
 # ── Entrar por busca (nome + senha) ──────────────────────────────────────
@@ -113,22 +147,7 @@ def entrar_por_busca(body: SalaBusca, db: Session = Depends(get_db)):
     if sala.status == "encerrada":
         raise HTTPException(status_code=410, detail="Partida já encerrada")
 
-    jogador = _criar_jogador(db, sala, body.nome_jogador)
-    db.commit()
-    db.refresh(sala)
-    db.refresh(jogador)
-
-    return {
-        "sala": _sala_info(sala),
-        "jogador": {
-            "id": jogador.id,
-            "nome": jogador.nome,
-            "saldo": jogador.saldo,
-            "status": jogador.status,
-            "ordem_entrada": jogador.ordem_entrada,
-            "session_token": jogador.session_token,
-        },
-    }
+    return _entrar(db, sala, body.nome_jogador, body.session_token)
 
 
 # ── Entrar por link direto ────────────────────────────────────────────────
@@ -139,22 +158,7 @@ def entrar_por_link(link_token: str, body: JoinByLink, db: Session = Depends(get
     if not sala:
         raise HTTPException(status_code=404, detail="Sala não encontrada ou partida encerrada")
 
-    jogador = _criar_jogador(db, sala, body.nome_jogador)
-    db.commit()
-    db.refresh(sala)
-    db.refresh(jogador)
-
-    return {
-        "sala": _sala_info(sala),
-        "jogador": {
-            "id": jogador.id,
-            "nome": jogador.nome,
-            "saldo": jogador.saldo,
-            "status": jogador.status,
-            "ordem_entrada": jogador.ordem_entrada,
-            "session_token": jogador.session_token,
-        },
-    }
+    return _entrar(db, sala, body.nome_jogador, body.session_token)
 
 
 # ── Estatísticas públicas ─────────────────────────────────────────────────
@@ -181,22 +185,7 @@ def entrar_por_codigo(body: SalaEntrarPorCodigo, db: Session = Depends(get_db)):
     if not sala or not pwd_context.verify(body.senha, sala.senha_hash):
         raise HTTPException(status_code=404, detail="Código ou senha inválidos")
 
-    jogador = _criar_jogador(db, sala, body.nome_jogador)
-    db.commit()
-    db.refresh(sala)
-    db.refresh(jogador)
-
-    return {
-        "sala": _sala_info(sala),
-        "jogador": {
-            "id": jogador.id,
-            "nome": jogador.nome,
-            "saldo": jogador.saldo,
-            "status": jogador.status,
-            "ordem_entrada": jogador.ordem_entrada,
-            "session_token": jogador.session_token,
-        },
-    }
+    return _entrar(db, sala, body.nome_jogador, body.session_token)
 
 
 # ── Info da sala ──────────────────────────────────────────────────────────

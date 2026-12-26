@@ -6,9 +6,12 @@ Banco digital em tempo real para partidas de **Super Banco Imobiliário**. Subst
 
 Cada jogador acessa o app pelo navegador. Um jogador cria a sala e vira o **host**; os demais entram pelo link de convite. A partir daí:
 
-- Transferências entre jogadores precisam de **aprovação coletiva** (maioria em 10 s)
+- Transferências entre jogadores precisam de **aprovação coletiva** (10 s para votar; só a maioria reprova e sem voto conta como aprovação)
+- Negociações só valem se o outro jogador aceitar; sem resposta, são recusadas. Depois do aceite, os demais votam com a mesma regra da maioria
+- Toda recusa mostra na tela o motivo e quem recusou
 - Propriedades são compradas, hipotecadas, construídas e leiloadas pelo app
 - O host pode expulsar jogadores, estornar transações e encerrar a partida
+- O host controla a partida: ajusta saldo, imóveis, casas e hipotecas, traz jogadores de volta, passa o cargo e gera um link (uso único, 10 min) para alguém recuperar o acesso em outro aparelho; tudo fica registrado no feed
 - Histórico completo acessível após o fim da partida
 
 ## Pré-requisitos

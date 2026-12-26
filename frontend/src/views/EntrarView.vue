@@ -119,17 +119,13 @@
 
 <script setup>
 import { ref, computed, onMounted } from 'vue'
-import { useRouter, useRoute } from 'vue-router'
+import { useRoute } from 'vue-router'
 import { api } from '../stores/api'
 import { useJogadorStore } from '../stores/jogadorStore'
-import { usePartidaStore } from '../stores/partidaStore'
-import { useWsStore } from '../stores/wsStore'
+import { abrirPartida } from '../stores/abrirPartida'
 
-const router = useRouter()
 const route = useRoute()
 const jogador = useJogadorStore()
-const partida = usePartidaStore()
-const ws = useWsStore()
 
 const codigoSala = ref('')
 const senha = ref('')
@@ -161,8 +157,9 @@ async function entrarPorLink() {
     const data = await api.post(`/salas/join/${linkToken.value}`, {
       link_token: linkToken.value,
       nome_jogador: nomeJogador.value.trim(),
+      session_token: jogador.sessionToken,
     })
-    await entrarNaSala(data)
+    await abrirPartida(data)
   } catch (e) {
     erro.value = e.message
   } finally {
@@ -182,28 +179,13 @@ async function entrar() {
       codigo: codigoSala.value.trim(),
       senha: senha.value,
       nome_jogador: nomeJogador.value.trim(),
+      session_token: jogador.sessionToken,
     })
-    await entrarNaSala(data)
+    await abrirPartida(data)
   } catch (e) {
     erro.value = e.message
   } finally {
     loading.value = false
-  }
-}
-
-async function entrarNaSala(data) {
-  jogador.setJogador(data.jogador)
-  partida.setSala(data.sala)
-  ws.connect(data.sala.id, data.jogador.session_token)
-  await Promise.all([
-    partida.carregarPropriedades(data.sala.id),
-    partida.carregarTransacoes(data.sala.id),
-  ])
-  const status = data.sala.status
-  if (status === 'lobby') {
-    router.push({ name: 'lobby', params: { salaId: data.sala.id } })
-  } else {
-    router.push({ name: 'dashboard', params: { salaId: data.sala.id } })
   }
 }
 </script>

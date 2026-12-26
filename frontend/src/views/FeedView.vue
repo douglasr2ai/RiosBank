@@ -30,6 +30,7 @@
               </div>
               <div class="feed-body">
                 <p class="feed-text" v-html="feedTexto(t)" />
+                <p v-if="t.status === 'reprovada'" class="feed-recusada">Não aprovada · nada mudou de mãos</p>
                 <div v-if="t.status === 'pendente'" class="timer-bar">
                   <div class="timer-fill" />
                 </div>
@@ -51,7 +52,7 @@
             <div class="time-divider"><span>{{ grupo.label }}</span></div>
             <div v-for="t in grupo.items" :key="t.id" class="feed-item extrato-item">
               <div class="feed-icon" :class="extratoIconClass(t)">
-                <svg v-if="isEntrada(t)" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                <svg v-if="valorExtrato(t) >= 0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
                   <line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/>
                 </svg>
                 <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
@@ -62,8 +63,9 @@
                 <p class="feed-text">{{ extratoDescricao(t) }}</p>
                 <p class="feed-time">{{ timeAgo(t.criada_em) }}</p>
               </div>
-              <span class="extrato-valor" :class="isEntrada(t) ? 'val-pos' : 'val-neg'">
-                {{ isEntrada(t) ? '+' : '-' }}{{ formatMoney(t.valor) }}
+              <span v-if="SEM_EFEITO[t.status]" class="extrato-valor text-muted">{{ SEM_EFEITO[t.status] }}</span>
+              <span v-else class="extrato-valor" :class="valorExtrato(t) < 0 ? 'val-neg' : 'val-pos'">
+                {{ valorExtrato(t) < 0 ? '-' : '+' }}{{ formatMoney(Math.abs(valorExtrato(t))) }}
               </span>
             </div>
           </template>
@@ -98,6 +100,10 @@ const nomeJog = (id) => {
   return partida.jogadores.find(j => j.id === id)?.nome || '?'
 }
 
+// O feed usa v-html; apelidos e descrições são digitados pelos jogadores
+const texto = (s) => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`)
+const nomeHtml = (id) => texto(nomeJog(id))
+
 const formatMoney = (val) => {
   if (!val && val !== 0) return 'R$0'
   return `R$ ${(val / 100).toLocaleString('pt-BR', { minimumFractionDigits: 0 })}`
@@ -127,24 +133,24 @@ const feedTexto = (t) => {
       if (nd.propriedades_recebidas?.length) recebe.push(`${nd.propriedades_recebidas.length} imóvel(is)`)
       const oferta = envia.length ? envia.join(' + ') : '—'
       const pedido = recebe.length ? recebe.join(' + ') : '—'
-      return `<b>${nomeJog(t.origem_id)}</b> negociou com <b>${nomeJog(t.destino_id)}</b> · enviou ${oferta} por ${pedido}`
+      return `<b>${nomeHtml(t.origem_id)}</b> negociou com <b>${nomeHtml(t.destino_id)}</b> · enviou ${oferta} por ${pedido}`
     } catch {
-      return `<b>${nomeJog(t.origem_id)}</b> negociou com <b>${nomeJog(t.destino_id)}</b>`
+      return `<b>${nomeHtml(t.origem_id)}</b> negociou com <b>${nomeHtml(t.destino_id)}</b>`
     }
   }
-  if (t.descricao) return t.descricao
+  if (t.descricao) return texto(t.descricao)
   const mapa = {
-    transferencia: `<b>${nomeJog(t.origem_id)}</b> transferiu <span class="val">${formatMoney(t.valor)}</span> para <b>${nomeJog(t.destino_id)}</b>`,
-    aluguel: `<b>${nomeJog(t.destino_id)}</b> recebeu aluguel de <b>${nomeJog(t.origem_id)}</b> · <span class="val-pos">+${formatMoney(t.valor)}</span>`,
-    compra_propriedade: `<b>${nomeJog(t.origem_id)}</b> comprou imóvel · <span class="val-neg">-${formatMoney(t.valor)}</span>`,
+    transferencia: `<b>${nomeHtml(t.origem_id)}</b> transferiu <span class="val">${formatMoney(t.valor)}</span> para <b>${nomeHtml(t.destino_id)}</b>`,
+    aluguel: `<b>${nomeHtml(t.destino_id)}</b> recebeu aluguel de <b>${nomeHtml(t.origem_id)}</b> · <span class="val-pos">+${formatMoney(t.valor)}</span>`,
+    compra_propriedade: `<b>${nomeHtml(t.origem_id)}</b> comprou imóvel · <span class="val-neg">-${formatMoney(t.valor)}</span>`,
     leilao: `Leilão encerrado · <span class="val">${formatMoney(t.valor)}</span>`,
-    hipoteca: `<b>${nomeJog(t.destino_id)}</b> hipotecou imóvel`,
-    recuperar_hipoteca: `<b>${nomeJog(t.origem_id)}</b> recuperou hipoteca`,
-    compra_casa: `<b>${nomeJog(t.origem_id)}</b> comprou casa/hotel`,
-    venda_casa: `<b>${nomeJog(t.origem_id)}</b> vendeu casa/hotel`,
+    hipoteca: `<b>${nomeHtml(t.destino_id)}</b> hipotecou imóvel`,
+    recuperar_hipoteca: `<b>${nomeHtml(t.origem_id)}</b> recuperou hipoteca`,
+    compra_casa: `<b>${nomeHtml(t.origem_id)}</b> comprou casa/hotel`,
+    venda_casa: `<b>${nomeHtml(t.origem_id)}</b> vendeu casa/hotel`,
     estorno: `Transação estornada · <span class="val">${formatMoney(t.valor)}</span>`,
-    falencia: `<b>${nomeJog(t.origem_id)}</b> foi à falência`,
-    pagamento_banco: `Pagamento do banco para <b>${nomeJog(t.destino_id)}</b>`,
+    falencia: `<b>${nomeHtml(t.origem_id)}</b> foi à falência`,
+    pagamento_banco: `Pagamento do banco para <b>${nomeHtml(t.destino_id)}</b>`,
   }
   return mapa[t.tipo] || t.tipo
 }
@@ -159,7 +165,25 @@ const extratoItems = computed(() =>
 
 const isEntrada = (t) => t.destino_id === jogador.id
 
-const extratoIconClass = (t) => isEntrada(t) ? 'fi-green' : 'fi-red'
+// Nesses estados o dinheiro não mudou de mãos
+const SEM_EFEITO = { pendente: 'Pendente', reprovada: 'Não aprovada' }
+
+// Positivo = entrou na minha conta. Na negociação pode ir dinheiro nos dois sentidos.
+const valorExtrato = (t) => {
+  let valor = t.valor
+  if (t.tipo === 'negociacao') {
+    try {
+      const nd = JSON.parse(t.descricao)
+      valor = (nd.dinheiro_enviado || 0) - (nd.dinheiro_recebido || 0)
+    } catch { /* sem detalhes: fica o valor da transação */ }
+  }
+  return isEntrada(t) ? valor : -valor
+}
+
+const extratoIconClass = (t) => {
+  if (t.status === 'pendente') return 'fi-amber'
+  return t.status !== 'reprovada' && valorExtrato(t) >= 0 ? 'fi-green' : 'fi-red'
+}
 
 const extratoDescricao = (t) => {
   const outro = isEntrada(t) ? nomeJog(t.origem_id) : nomeJog(t.destino_id)
@@ -175,6 +199,7 @@ const extratoDescricao = (t) => {
     estorno: `Estorno`,
     falencia: `Falência`,
     pagamento_banco: isEntrada(t) ? `Recebimento do banco` : `Pagamento ao banco`,
+    ajuste_host: 'Ajuste do host',
     negociacao: isEntrada(t) ? `Negociação com ${outro}` : `Negociação com ${outro}`,
   }
   return mapa[t.tipo] || t.tipo
@@ -289,6 +314,7 @@ onMounted(async () => {
 
 .feed-body { flex: 1; min-width: 0; }
 .feed-text { font-size: 13px; font-weight: 600; line-height: 1.45; margin-bottom: 4px; }
+.feed-recusada { font-size: 12px; font-weight: 600; color: var(--danger); margin-bottom: 4px; }
 .feed-time { font-size: 10px; font-family: 'JetBrains Mono', monospace; color: var(--text-2); opacity: .6; }
 
 .timer-bar { height: 2px; background: rgba(246,173,85,.15); border-radius: 2px; margin: 4px 0; overflow: hidden; }

@@ -14,6 +14,7 @@ const routes = [
   { path: '/espectador/:salaId', name: 'espectador', component: () => import('../views/EspectadorView.vue'), meta: { requiresSession: true } },
   { path: '/historico', name: 'historico-busca', component: () => import('../views/HistoricoBuscaView.vue') },
   { path: '/historico/:linkToken', name: 'historico-resumo', component: () => import('../views/HistoricoResumoView.vue') },
+  { path: '/recuperar', name: 'recuperar', component: () => import('../views/RecuperarView.vue') },
   { path: '/join/:linkToken', name: 'join', component: () => import('../views/EntrarView.vue') },
 ]
 

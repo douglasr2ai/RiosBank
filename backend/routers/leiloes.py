@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
+import regras
 from database import get_db
 from models import Leilao, Lance, Jogador, Sala, PossePropriedade, Transacao
 from schemas import LeilaoCreate, LanceCreate
@@ -29,6 +30,9 @@ async def iniciar_leilao(body: LeilaoCreate, db: Session = Depends(get_db)):
     ).first()
     if not posse:
         raise HTTPException(status_code=404, detail="Propriedade não encontrada nesta sala")
+
+    if posse.jogador_id not in (None, jogador.id):
+        raise HTTPException(status_code=403, detail="Só o dono pode leiloar este imóvel")
 
     leilao_ativo = db.query(Leilao).filter_by(
         sala_id=body.sala_id, status="ativo"
@@ -122,6 +126,9 @@ async def encerrar_leilao(leilao_id: str, session_token: str, db: Session = Depe
     if not jogador:
         raise HTTPException(status_code=403, detail="Sessão inválida")
 
+    if not regras.passou(leilao.iniciado_em, regras.PRAZO_LEILAO):
+        return {"status": "ativo"}
+
     leilao.status = "encerrado"
     leilao.encerrado_em = datetime.now(timezone.utc)
 
@@ -133,8 +140,17 @@ async def encerrar_leilao(leilao_id: str, session_token: str, db: Session = Depe
             sala_id=leilao.sala_id, propriedade_id=leilao.propriedade_id
         ).first()
 
-        if vencedor and posse:
+        # Imóvel do banco não tem vendedor; se tem dono, é quem iniciou o leilão.
+        vendedor = db.query(Jogador).filter_by(id=posse.jogador_id).first() if posse and posse.jogador_id else None
+
+        if not posse or (vendedor and vendedor.id != leilao.iniciado_por):
+            resultado["motivo"] = "O imóvel mudou de dono durante o leilão"
+        elif not vencedor or vencedor.status != "ativo" or vencedor.saldo < leilao.lance_atual:
+            resultado["motivo"] = "O vencedor não tem mais saldo para pagar o lance"
+        else:
             vencedor.saldo -= leilao.lance_atual
+            if vendedor:
+                vendedor.saldo += leilao.lance_atual
             posse.jogador_id = vencedor.id
 
             transacao = Transacao(
@@ -142,12 +158,15 @@ async def encerrar_leilao(leilao_id: str, session_token: str, db: Session = Depe
                 tipo="leilao",
                 valor=leilao.lance_atual,
                 origem_id=vencedor.id,
+                destino_id=vendedor.id if vendedor else None,
                 propriedade_id=leilao.propriedade_id,
                 descricao=f"Leilão — {posse.propriedade.nome}",
                 status="aprovada",
                 resolvida_em=datetime.now(timezone.utc),
             )
             db.add(transacao)
+            sala = db.query(Sala).filter_by(id=leilao.sala_id).first()
+            sala.ultima_atividade = datetime.now(timezone.utc)
             resultado["vencedor_id"] = vencedor.id
             resultado["vencedor_nome"] = vencedor.nome
 

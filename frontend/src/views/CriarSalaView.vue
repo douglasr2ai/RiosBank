@@ -43,16 +43,7 @@
 
         <div class="field">
           <label>Versão do jogo</label>
-          <div class="input-wrap">
-            <span class="input-icon">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
-                <rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/>
-              </svg>
-            </span>
-            <select v-model="form.versao_jogo" style="padding-left: 40px">
-              <option value="super_banco_imobiliario">Super Banco Imobiliário · R$25.000</option>
-            </select>
-          </div>
+          <CampoSelecao v-model="form.versao_jogo" :opcoes="VERSOES" rotulo="Versão do jogo" />
         </div>
 
         <div class="field">
@@ -82,6 +73,7 @@
 </template>
 
 <script setup>
+import CampoSelecao from '../components/CampoSelecao.vue'
 import { ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { api } from '../stores/api'
@@ -94,6 +86,7 @@ const jogador = useJogadorStore()
 const partida = usePartidaStore()
 const ws = useWsStore()
 
+const VERSOES = [{ valor: 'super_banco_imobiliario', texto: 'Super Banco Imobiliário', detalhe: 'R$ 25.000' }]
 const form = ref({
   nome: '',
   senha: '',

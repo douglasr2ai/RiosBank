@@ -227,13 +227,13 @@ const steps = [
 const features = [
   {
     title: 'Aprovação coletiva',
-    text: 'Sem banqueiro: cada transação passa por aprovação de todos os jogadores. Timer de 10 segundos — sem voto conta como aprovação.',
+    text: 'Sem banqueiro: cada transação passa por aprovação de todos os jogadores. Timer de 10 segundos — sem voto conta como aprovação. Negociações só valem se o outro jogador aceitar.',
     iconClass: 'fi-green',
     icon: '<path d="M22 11.08V12a10 10 0 11-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/>',
   },
   {
     title: 'Leilão em tempo real',
-    text: 'Inicie um leilão de qualquer imóvel. Todos os jogadores dão lances com incrementos de R$100, R$500 ou R$1.000 dentro de 60 segundos.',
+    text: 'Leiloe um imóvel seu. Os outros jogadores dão lances com incrementos de R$100, R$500 ou R$1.000 dentro de 60 segundos.',
     iconClass: 'fi-amber',
     icon: '<path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"/>',
   },

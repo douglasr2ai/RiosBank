@@ -12,11 +12,14 @@ from models import Jogador, Sala
 from ws_manager import manager
 from seed import seed_propriedades
 
-from routers import salas, jogadores, transacoes, propriedades, leiloes, historico
+from routers import salas, jogadores, transacoes, propriedades, leiloes, historico, controle
 
 
 INATIVIDADE_LIMITE = timedelta(minutes=20)
 INTERVALO_VERIFICACAO = 300  # 5 minutos
+TOLERANCIA_HOST = 60  # segundos que o host tem para voltar antes de perder o cargo
+
+_sucessoes: dict = {}  # sala_id -> tarefa aguardando o host voltar
 
 
 async def _tarefa_encerramento_inativo():
@@ -48,6 +51,15 @@ def _aplicar_migrations():
         cols_jogadores = {row[1] for row in conn.execute(text("PRAGMA table_info(jogadores)"))}
         if "avisos_cobranca" not in cols_jogadores:
             conn.execute(text("ALTER TABLE jogadores ADD COLUMN avisos_cobranca INTEGER NOT NULL DEFAULT 0"))
+            conn.commit()
+
+        if "divida_aviso" not in cols_jogadores:
+            conn.execute(text("ALTER TABLE jogadores ADD COLUMN divida_aviso INTEGER NOT NULL DEFAULT 0"))
+            conn.commit()
+
+        cols_transacoes = {row[1] for row in conn.execute(text("PRAGMA table_info(transacoes)"))}
+        if "quantidade" not in cols_transacoes:
+            conn.execute(text("ALTER TABLE transacoes ADD COLUMN quantidade INTEGER"))
             conn.commit()
 
         cols_salas = {row[1] for row in conn.execute(text("PRAGMA table_info(salas)"))}
@@ -99,6 +111,7 @@ app.include_router(transacoes.router)
 app.include_router(propriedades.router)
 app.include_router(leiloes.router)
 app.include_router(historico.router)
+app.include_router(controle.router)
 
 
 @app.get("/health")
@@ -120,14 +133,17 @@ async def websocket_endpoint(
     ).first()
 
     if not jogador or jogador.status == "expulso":
+        await websocket.accept()  # sem aceitar antes, o celular não recebe o código
         await websocket.close(code=4001)
         return
 
     sala = db.query(Sala).filter_by(id=sala_id).first()
     if not sala or sala.status == "encerrada":
+        await websocket.accept()
         await websocket.close(code=4002)
         return
 
+    db.close()  # senão cada celular prende uma conexão do banco enquanto estiver na partida
     await manager.connect(websocket, sala_id, session_token)
 
     # Notificar sala que jogador conectou/reconectou
@@ -143,15 +159,18 @@ async def websocket_endpoint(
         },
     })
 
-    # Suceder host se necessário (host desconectado)
-    _verificar_sucessao_host(sala_id, sala, db)
+    _atualizar_sucessao_host(sala_id)
 
     try:
         while True:
             # Mensagens client → server (ping/keep-alive)
             await websocket.receive_text()
-    except WebSocketDisconnect:
+    except (WebSocketDisconnect, RuntimeError):  # RuntimeError: fechada pelo próprio servidor
         manager.disconnect(websocket, sala_id)
+        with SessionLocal() as consulta:  # o token pode ter mudado de aparelho
+            atual = consulta.query(Jogador.session_token).filter_by(id=jogador.id).scalar()
+        if atual in manager.connected_tokens(sala_id):
+            return  # já voltou por outra conexão; esta era a antiga
 
         # Notificar sala que jogador desconectou
         await manager.broadcast(sala_id, {
@@ -159,36 +178,55 @@ async def websocket_endpoint(
             "dados": {"jogador_id": jogador.id, "nome": jogador.nome, "online": False},
         })
 
-        # Verificar se o host desconectou e promover substituto
-        db2 = SessionLocal()
-        try:
-            sala2 = db2.query(Sala).filter_by(id=sala_id).first()
-            if sala2 and sala2.host_jogador_id == jogador.id:
-                _verificar_sucessao_host(sala_id, sala2, db2, force=True)
-        finally:
-            db2.close()
+        _atualizar_sucessao_host(sala_id)
 
 
-def _verificar_sucessao_host(sala_id: str, sala: Sala, db: Session, force: bool = False):
-    connected = manager.connected_tokens(sala_id)
+def _host_online(sala_id: str, sala: Sala, db: Session) -> bool:
     host = db.query(Jogador).filter_by(id=sala.host_jogador_id).first()
+    return bool(host) and host.session_token in manager.connected_tokens(sala_id)
 
-    if force or not host or host.session_token not in connected:
-        # Promover o jogador ativo com menor ordem_entrada que está online
+
+def _atualizar_sucessao_host(sala_id: str):
+    """Host ausente: começa a contar o prazo para ele voltar. Host presente: cancela a contagem."""
+    db = SessionLocal()
+    try:
+        sala = db.query(Sala).filter_by(id=sala_id).first()
+        ausente = bool(sala) and sala.status != "encerrada" and not _host_online(sala_id, sala, db)
+    finally:
+        db.close()
+
+    if not ausente:
+        tarefa = _sucessoes.pop(sala_id, None)
+        if tarefa:
+            tarefa.cancel()
+    elif sala_id not in _sucessoes:
+        _sucessoes[sala_id] = asyncio.create_task(_suceder_host(sala_id))
+
+
+async def _suceder_host(sala_id: str):
+    await asyncio.sleep(TOLERANCIA_HOST)
+    _sucessoes.pop(sala_id, None)
+
+    db = SessionLocal()
+    try:
+        sala = db.query(Sala).filter_by(id=sala_id).first()
+        if not sala or sala.status == "encerrada" or _host_online(sala_id, sala, db):
+            return
+        online = manager.connected_tokens(sala_id)
         ativos = (
             db.query(Jogador)
             .filter_by(sala_id=sala_id, status="ativo")
             .order_by(Jogador.ordem_entrada)
             .all()
         )
-        for candidato in ativos:
-            if candidato.session_token in connected and candidato.id != sala.host_jogador_id:
-                sala.host_jogador_id = candidato.id
-                db.commit()
-                asyncio.create_task(
-                    manager.broadcast(sala_id, {
-                        "tipo": "host_alterado",
-                        "dados": {"novo_host_id": candidato.id, "nome": candidato.nome},
-                    })
-                )
-                break
+        candidato = next((j for j in ativos if j.session_token in online), None)
+        if not candidato:
+            return  # ninguém online; a próxima conexão recomeça a contagem
+        sala.host_jogador_id = candidato.id
+        db.commit()
+        await manager.broadcast(sala_id, {
+            "tipo": "host_alterado",
+            "dados": {"novo_host_id": candidato.id, "nome": candidato.nome},
+        })
+    finally:
+        db.close()

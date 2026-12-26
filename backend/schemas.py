@@ -1,7 +1,7 @@
 from __future__ import annotations
 from datetime import datetime
-from typing import Optional, List, Any
-from pydantic import BaseModel
+from typing import Optional, List, Any, Literal
+from pydantic import BaseModel, Field
 
 
 # ── Sala ──────────────────────────────────────────────────────────────────
@@ -17,17 +17,20 @@ class SalaBusca(BaseModel):
     nome: str
     senha: str
     nome_jogador: str
+    session_token: Optional[str] = None  # sessão que este navegador já tem
 
 
 class SalaEntrarPorCodigo(BaseModel):
     codigo: str
     senha: str
     nome_jogador: str
+    session_token: Optional[str] = None  # sessão que este navegador já tem
 
 
 class JoinByLink(BaseModel):
     link_token: str
     nome_jogador: str
+    session_token: Optional[str] = None  # sessão que este navegador já tem
 
 
 class SalaInfo(BaseModel):
@@ -75,21 +78,30 @@ class ReconnectRequest(BaseModel):
 
 # ── Transação ─────────────────────────────────────────────────────────────
 
+class NegociacaoDados(BaseModel):
+    dinheiro_enviado: int = Field(0, ge=0)
+    dinheiro_recebido: int = Field(0, ge=0)
+    propriedades_enviadas: List[int] = []
+    propriedades_recebidas: List[int] = []
+
+
 class TransacaoCreate(BaseModel):
     sala_id: str
     session_token: str
     tipo: str
-    valor: int
+    valor: int = 0  # só vale em transferencia e pagamento_banco; nos demais o servidor calcula
+    quantidade: int = Field(1, ge=1, le=5)  # casas a comprar/vender (hotel conta como 1)
+    soma_dados: Optional[int] = Field(None, ge=2, le=12)  # aluguel de ações
     destino_id: Optional[str] = None
     origem_id_override: Optional[str] = None  # usado por pagamento_banco para indicar quem paga
     propriedade_id: Optional[int] = None
     descricao: Optional[str] = None
-    negociacao_dados: Optional[dict] = None
+    negociacao_dados: Optional[NegociacaoDados] = None
 
 
 class VotoCreate(BaseModel):
     session_token: str
-    voto: str  # aprovado | reprovado
+    voto: Literal["aprovado", "reprovado"]
 
 
 class TransacaoInfo(BaseModel):
@@ -148,6 +160,29 @@ class PosseInfo(BaseModel):
 class PropriedadeAcao(BaseModel):
     session_token: str
     sala_id: str
+
+
+# ── Controle do host ──────────────────────────────────────────────────────
+
+class AjusteJogador(BaseModel):
+    session_token: str
+    jogador_id: str
+
+
+class AjusteSaldo(AjusteJogador):
+    valor: int = Field(ge=-10**12, le=10**12)  # centavos; negativo retira
+
+
+class AjustePropriedade(BaseModel):
+    session_token: str
+    propriedade_id: int
+    jogador_id: Optional[str] = None  # None = banco
+    nivel: int = Field(0, ge=0, le=5)  # 0 a 4 casas, 5 = hotel
+    hipotecada: bool = False
+
+
+class RecuperacaoToken(BaseModel):
+    token: str
 
 
 # ── Leilão ────────────────────────────────────────────────────────────────

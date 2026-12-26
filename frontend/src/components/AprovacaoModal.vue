@@ -99,7 +99,9 @@
           </div>
         </div>
 
-        <p v-if="dados.destinatario_aceitou" class="hint-text text-muted">Sem voto = aprovação automática</p>
+        <p class="hint-text text-muted">
+          {{ dados.destinatario_aceitou ? 'Só a maioria reprova · sem voto = aprovação automática' : 'Sem resposta = proposta recusada' }}
+        </p>
 
         <div v-if="podeVotar && !jaVotei" class="btn-row">
           <button class="btn btn-danger" @click="votar('reprovado')">
@@ -163,7 +165,7 @@
           </div>
         </div>
 
-        <p class="hint-text text-muted">Sem voto = aprovação automática</p>
+        <p class="hint-text text-muted">Só a maioria reprova · sem voto = aprovação automática</p>
 
         <div v-if="podeVotar && !jaVotei" class="btn-row">
           <button class="btn btn-danger" @click="votar('reprovado')">Reprovar</button>
@@ -184,19 +186,21 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { usePartidaStore } from '../stores/partidaStore'
 import { useJogadorStore } from '../stores/jogadorStore'
 import { api } from '../stores/api'
 
 const DURACAO = 10
+const NOVA_TENTATIVA = 2
 const partida = usePartidaStore()
 const jogador = useJogadorStore()
 
 const dados = computed(() => partida.aprovacaoPendente)
 const timer = ref(DURACAO)
-const jaVotei = ref(false)
+const jaVotei = ref(!!dados.value?.votos?.[jogador.id])
 let interval = null
+let montado = true
 
 const votantes = computed(() => {
   const votos = dados.value?.votos || {}
@@ -285,14 +289,22 @@ async function votar(voto) {
 }
 
 async function resolverTimeout() {
-  if (!dados.value) return
+  const id = dados.value?.transacao_id
+  if (!id) return
   try {
-    await api.post(`/transacoes/${dados.value.transacao_id}/resolver?session_token=${jogador.sessionToken}`)
+    const { status } = await api.post(`/transacoes/${id}/resolver?session_token=${jogador.sessionToken}`)
+    if (status !== 'pendente') {
+      partida.removerAprovacao(id)
+      return
+    }
   } catch {}
+  // Prazo ainda correndo no servidor, ou falha de rede
+  if (montado) iniciarTimer(NOVA_TENTATIVA)
 }
 
-onMounted(() => {
-  timer.value = DURACAO
+function iniciarTimer(segundos) {
+  clearInterval(interval)
+  timer.value = segundos
   interval = setInterval(() => {
     timer.value--
     if (timer.value <= 0) {
@@ -300,9 +312,19 @@ onMounted(() => {
       resolverTimeout()
     }
   }, 1000)
+}
+
+// O destinatário aceitou: os demais ganham o prazo inteiro para votar
+watch(() => dados.value?.destinatario_aceitou, (aceitou) => {
+  if (aceitou) iniciarTimer(DURACAO)
 })
 
-onUnmounted(() => clearInterval(interval))
+onMounted(() => iniciarTimer(DURACAO))
+
+onUnmounted(() => {
+  montado = false
+  clearInterval(interval)
+})
 </script>
 
 <style scoped>

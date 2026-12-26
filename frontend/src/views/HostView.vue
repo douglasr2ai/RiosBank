@@ -20,10 +20,7 @@
         </div>
         <div class="field">
           <label>Jogador</label>
-          <select v-model="bForm.jogador_id" style="padding-left:14px">
-            <option value="" disabled>Selecione</option>
-            <option v-for="j in jogadoresAtivos" :key="j.id" :value="j.id">{{ j.nome }}</option>
-          </select>
+          <CampoSelecao v-model="bForm.jogador_id" :opcoes="opcoesJogadores" rotulo="Jogador" />
         </div>
         <div class="field">
           <label>Valor (R$)</label>
@@ -34,6 +31,8 @@
         </div>
         <button class="btn btn-green" @click="solicitarBanco">Solicitar aprovação</button>
       </div>
+
+      <ControlePartida :sala-id="salaId" />
 
       <!-- Jogadores + expulsar -->
       <p class="section-title">Jogadores</p>
@@ -100,19 +99,27 @@
 </template>
 
 <script setup>
-import { ref, computed } from 'vue'
-import { useRoute } from 'vue-router'
+import { ref, computed, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { useJogadorStore } from '../stores/jogadorStore'
 import { usePartidaStore } from '../stores/partidaStore'
 import { useToastStore } from '../stores/toastStore'
 import { api } from '../stores/api'
 import BottomNav from '../components/BottomNav.vue'
+import CampoSelecao from '../components/CampoSelecao.vue'
+import ControlePartida from '../components/ControlePartida.vue'
 
 const route = useRoute()
 const salaId = computed(() => route.params.salaId)
 const jogador = useJogadorStore()
 const partida = usePartidaStore()
 const toast = useToastStore()
+const router = useRouter()
+
+// Passou o cargo adiante: este painel deixa de valer
+watch(() => partida.sala?.host_jogador_id, (hostId) => {
+  if (hostId && hostId !== jogador.id) router.replace({ name: 'dashboard', params: { salaId: salaId.value } })
+}, { immediate: true })
 
 const bancoDir = ref('receber')
 const bForm = ref({ jogador_id: '', valor_reais: '' })
@@ -120,8 +127,11 @@ const confirmando = ref(null)
 let confirmTimer = null
 
 const jogadoresAtivos = computed(() => partida.jogadoresAtivos)
+const opcoesJogadores = computed(() => jogadoresAtivos.value.map(j => ({
+  valor: j.id, texto: j.nome, detalhe: formatMoney(j.saldo),
+})))
 const transacoesAprovadas = computed(() =>
-  partida.transacoes.filter(t => t.status === 'aprovada' && t.tipo !== 'estorno')
+  partida.transacoes.filter(t => t.status === 'aprovada' && !['estorno', 'ajuste_host'].includes(t.tipo))
 )
 
 const formatMoney = (val) => {

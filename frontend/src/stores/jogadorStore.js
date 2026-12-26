@@ -44,13 +44,16 @@ export const useJogadorStore = defineStore('jogador', () => {
     localStorage.removeItem('rb_session_token')
   }
 
+  // Devolve false se a sessão não vale mais, e null se não deu para saber (sem rede, servidor
+  // reiniciando). Nesse caso a sessão fica guardada: apagá-la faria a pessoa entrar duplicada.
   async function reconnect() {
     if (!sessionToken.value) return false
     try {
       const data = await api.post('/jogadores/reconnect', { session_token: sessionToken.value })
       setJogador(data.jogador)
       return data
-    } catch {
+    } catch (e) {
+      if (![403, 404, 410].includes(e.status)) return null
       clear()
       return false
     }

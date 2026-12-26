@@ -24,6 +24,7 @@ class Sala(Base):
     link_token = Column(String, nullable=False, unique=True, default=new_uuid)
     status = Column(String, nullable=False, default="lobby")  # lobby | em_andamento | encerrada
     host_jogador_id = Column(String, ForeignKey("jogadores.id"), nullable=True)
+    # Sem uso: o banco não tem mais limite de peças. Ficam para não migrar os bancos existentes.
     casas_disponiveis = Column(Integer, nullable=False, default=32)
     hoteis_disponiveis = Column(Integer, nullable=False, default=12)
     versao_jogo = Column(String, nullable=False, default="super_banco_imobiliario")
@@ -51,12 +52,25 @@ class Jogador(Base):
     status = Column(String, nullable=False, default="ativo")  # ativo | falido | expulso
     ordem_entrada = Column(Integer, nullable=False, default=0)
     avisos_cobranca = Column(Integer, nullable=False, default=0)
+    divida_aviso = Column(Integer, nullable=False, default=0)  # maior dívida que gerou os avisos atuais
     criado_em = Column(DateTime, default=now_utc)
 
     sala = relationship("Sala", foreign_keys=[sala_id], back_populates="jogadores")
     posses = relationship("PossePropriedade", back_populates="jogador")
     votos = relationship("Voto", back_populates="jogador")
     lances = relationship("Lance", back_populates="jogador")
+
+
+class Recuperacao(Base):
+    """Link de uso único que leva um jogador para outro aparelho. Guarda só o hash do token."""
+    __tablename__ = "recuperacoes"
+
+    id = Column(String, primary_key=True, default=new_uuid)
+    jogador_id = Column(String, ForeignKey("jogadores.id"), nullable=False)
+    criada_por = Column(String, ForeignKey("jogadores.id"), nullable=False)
+    token_hash = Column(String, nullable=False, unique=True)
+    expira_em = Column(DateTime, nullable=False)
+    usada_em = Column(DateTime, nullable=True)
 
 
 class Propriedade(Base):
@@ -106,8 +120,9 @@ class Transacao(Base):
     sala_id = Column(String, ForeignKey("salas.id"), nullable=False)
     tipo = Column(String, nullable=False)
     # tipos: transferencia | compra_propriedade | aluguel | hipoteca | recuperar_hipoteca
-    #        compra_casa | venda_casa | leilao | pagamento_banco | falencia | estorno | troca
+    #        compra_casa | venda_casa | leilao | pagamento_banco | falencia | estorno | troca | ajuste_host
     valor = Column(Integer, nullable=False)
+    quantidade = Column(Integer, nullable=True)  # casas compradas/vendidas (hotel conta como 1)
     origem_id = Column(String, ForeignKey("jogadores.id"), nullable=True)
     destino_id = Column(String, ForeignKey("jogadores.id"), nullable=True)
     propriedade_id = Column(Integer, ForeignKey("propriedades.id"), nullable=True)

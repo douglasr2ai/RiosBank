@@ -94,6 +94,7 @@ import { useToastStore } from '../stores/toastStore'
 import { api } from '../stores/api'
 
 const DURACAO = 60
+const NOVA_TENTATIVA = 2
 const partida = usePartidaStore()
 const jogador = useJogadorStore()
 const ws = useWsStore()
@@ -102,6 +103,7 @@ const toast = useToastStore()
 const dados = computed(() => partida.leilaoAtivo || {})
 const timer = ref(DURACAO)
 let interval = null
+let montado = true
 
 const propInfo = computed(() => {
   const posseId = dados.value?.propriedade_id
@@ -141,12 +143,17 @@ async function darLance(incremento) {
 async function encerrarLeilao() {
   if (!dados.value?.leilao_id) return
   try {
-    await api.post(`/leiloes/${dados.value.leilao_id}/encerrar?session_token=${jogador.sessionToken}`)
+    const { status } = await api.post(`/leiloes/${dados.value.leilao_id}/encerrar?session_token=${jogador.sessionToken}`)
+    if (status === 'already_closed') partida.clearLeilao()
+    if (status !== 'ativo') return
   } catch {}
+  // Prazo ainda correndo no servidor, ou falha de rede
+  if (montado) iniciarTimer(NOVA_TENTATIVA)
 }
 
-onMounted(() => {
-  timer.value = DURACAO
+function iniciarTimer(segundos) {
+  clearInterval(interval)
+  timer.value = segundos
   interval = setInterval(() => {
     timer.value--
     if (timer.value <= 0) {
@@ -154,9 +161,14 @@ onMounted(() => {
       encerrarLeilao()
     }
   }, 1000)
-})
+}
 
-onUnmounted(() => clearInterval(interval))
+onMounted(() => iniciarTimer(DURACAO))
+
+onUnmounted(() => {
+  montado = false
+  clearInterval(interval)
+})
 </script>
 
 <style scoped>

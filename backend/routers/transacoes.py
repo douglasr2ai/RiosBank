@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import update as sql_update
 from sqlalchemy.orm import Session
 
+import regras
 from database import get_db
 from models import Transacao, Voto, Jogador, Sala, PossePropriedade
 from schemas import TransacaoCreate, VotoCreate
@@ -12,11 +13,11 @@ from ws_manager import manager
 
 router = APIRouter(prefix="/transacoes", tags=["transacoes"])
 
+# Tipos que um jogador pode pedir. Leilão e estorno são criados só pelo servidor.
 TIPOS_VALIDOS = {
     "transferencia", "compra_propriedade", "aluguel", "hipoteca",
-    "recuperar_hipoteca", "compra_casa", "venda_casa", "leilao",
-    "pagamento_banco", "falencia", "estorno", "troca", "venda_banco",
-    "negociacao",
+    "recuperar_hipoteca", "compra_casa", "venda_casa",
+    "pagamento_banco", "venda_banco", "negociacao",
 }
 
 TIPOS_COM_INSOLVENCIA = {"aluguel", "transferencia", "leilao", "pagamento_banco"}
@@ -41,7 +42,6 @@ def _liquidar_forcado(
     db: Session,
 ) -> dict:
     """Liquida propriedades do devedor para abater dívida. Retorna resultado."""
-    sala = db.query(Sala).filter_by(id=sala_id).first()
     credor = db.query(Jogador).filter_by(id=credor_id).first() if credor_id else None
 
     posses = db.query(PossePropriedade).filter_by(sala_id=sala_id, jogador_id=devedor.id).all()
@@ -85,16 +85,12 @@ def _liquidar_forcado(
                 valor_abatido += half
                 item["hotel_vendido"] = True
                 posse.tem_hotel = False
-                if sala:
-                    sala.hoteis_disponiveis += 1
             if posse.num_casas > 0:
                 half_casa = (prop.custo_casa or 0) // 2
                 total_casas = posse.num_casas * half_casa
                 devedor.saldo += total_casas
                 valor_abatido += total_casas
                 item["casas_vendidas"] = posse.num_casas
-                if sala:
-                    sala.casas_disponiveis += posse.num_casas
                 posse.num_casas = 0
             # Imóvel vendido ao banco pelo valor de hipoteca (metade do valor de compra)
             devedor.saldo += prop.valor_hipoteca
@@ -130,7 +126,14 @@ def _resolve_transacao(transacao: Transacao, db: Session) -> tuple:
     Retorna (falidos, aviso_dict | None).
     aviso_dict["aviso"]=True → cobrança bloqueada (aviso de insolvência).
     aviso_dict["liquidacao"]=True → liquidação forçada executada.
+    aviso_dict["cancelada"]=True → deixou de ser possível durante a votação; nada foi aplicado.
     """
+    erro = regras.validar(transacao, db)
+    if erro:
+        transacao.status = "reprovada"
+        transacao.resolvida_em = datetime.now(timezone.utc)
+        return [], {"cancelada": True, "motivo": erro}
+
     falidos = []
     destino_ja_pago = False
 
@@ -192,6 +195,7 @@ def _resolve_transacao(transacao: Transacao, db: Session) -> tuple:
                     elif origem.avisos_cobranca < 2:
                         # Aviso 1 ou 2 — não aplica a cobrança
                         origem.avisos_cobranca += 1
+                        origem.divida_aviso = max(origem.divida_aviso, transacao.valor)
                         transacao.status = "reprovada"
                         transacao.resolvida_em = datetime.now(timezone.utc)
                         credor = (
@@ -214,6 +218,8 @@ def _resolve_transacao(transacao: Transacao, db: Session) -> tuple:
                             origem, transacao.valor, transacao.destino_id, transacao.sala_id, db
                         )
                         destino_ja_pago = True
+                        origem.avisos_cobranca = 0
+                        origem.divida_aviso = 0
                         if resultado["falido"]:
                             falidos.append(origem.id)
                         sala_obj = db.query(Sala).filter_by(id=transacao.sala_id).first()
@@ -229,10 +235,11 @@ def _resolve_transacao(transacao: Transacao, db: Session) -> tuple:
                         }
                 else:
                     origem.saldo -= transacao.valor
-                    if origem.saldo < 0:
-                        origem.saldo = 0
-                        origem.status = "falido"
-                        falidos.append(origem.id)
+                    # Quitou uma cobrança do tamanho da que gerou os avisos: recomeça a contagem.
+                    # Pagar uma dívida menor não zera, senão daria para adiar a grande para sempre.
+                    if transacao.tipo in TIPOS_COM_INSOLVENCIA and transacao.valor >= origem.divida_aviso:
+                        origem.avisos_cobranca = 0
+                        origem.divida_aviso = 0
 
         if transacao.destino_id and not destino_ja_pago:
             destino = db.query(Jogador).filter_by(id=transacao.destino_id).first()
@@ -271,53 +278,10 @@ def _resolve_transacao(transacao: Transacao, db: Session) -> tuple:
             if posse:
                 posse.hipotecada = False
 
-        if transacao.tipo == "compra_casa" and transacao.propriedade_id:
-            posse = db.query(PossePropriedade).filter_by(
-                sala_id=transacao.sala_id,
-                propriedade_id=transacao.propriedade_id,
-            ).first()
-            sala = db.query(Sala).filter_by(id=transacao.sala_id).first()
-            if posse and sala:
-                prop = posse.propriedade
-                if prop and prop.custo_casa and prop.custo_casa > 0:
-                    quantidade = max(1, round(transacao.valor / prop.custo_casa))
-                else:
-                    quantidade = 1
-                for _ in range(quantidade):
-                    if not posse.tem_hotel:
-                        if posse.num_casas < 4:
-                            posse.num_casas += 1
-                            sala.casas_disponiveis -= 1
-                        elif posse.num_casas == 4:
-                            posse.tem_hotel = True
-                            posse.num_casas = 0
-                            sala.casas_disponiveis += 4
-                            sala.hoteis_disponiveis -= 1
-
-        if transacao.tipo == "venda_casa" and transacao.propriedade_id:
-            posse = db.query(PossePropriedade).filter_by(
-                sala_id=transacao.sala_id,
-                propriedade_id=transacao.propriedade_id,
-            ).first()
-            sala = db.query(Sala).filter_by(id=transacao.sala_id).first()
-            if posse and sala:
-                prop = posse.propriedade
-                half = (prop.custo_casa // 2) if (prop and prop.custo_casa) else 0
-                if posse.tem_hotel:
-                    quantidade = 1
-                elif half > 0:
-                    quantidade = max(1, round(transacao.valor / half))
-                else:
-                    quantidade = 1
-                for _ in range(quantidade):
-                    if posse.tem_hotel:
-                        posse.tem_hotel = False
-                        posse.num_casas = 4
-                        sala.hoteis_disponiveis += 1
-                        sala.casas_disponiveis -= 4
-                    elif posse.num_casas > 0:
-                        posse.num_casas -= 1
-                        sala.casas_disponiveis += 1
+        if transacao.tipo in ("compra_casa", "venda_casa"):
+            posse = regras.buscar_posse(db, transacao.sala_id, transacao.propriedade_id)
+            passo = transacao.quantidade if transacao.tipo == "compra_casa" else -transacao.quantidade
+            regras.aplicar_nivel(posse, regras.nivel(posse) + passo)
 
     sala_obj = db.query(Sala).filter_by(id=transacao.sala_id).first()
     if sala_obj:
@@ -326,74 +290,71 @@ def _resolve_transacao(transacao: Transacao, db: Session) -> tuple:
     return falidos, None
 
 
+def _votantes(transacao: Transacao, db: Session) -> list:
+    """Jogadores ativos que não participam da transação."""
+    sala = db.query(Sala).filter_by(id=transacao.sala_id).first()
+    return [
+        j for j in sala.jogadores
+        if j.status == "ativo" and j.id not in (transacao.origem_id, transacao.destino_id)
+    ]
+
+
+def _votos(transacao: Transacao, db: Session) -> dict:
+    return {v.jogador_id: v.voto for v in db.query(Voto).filter_by(transacao_id=transacao.id).all()}
+
+
 def _check_resultado_votos(transacao: Transacao, db: Session) -> Optional[str]:
     """Retorna 'aprovada', 'reprovada' ou None se ainda indeciso."""
+    votos = _votos(transacao, db)
     if transacao.tipo == "negociacao":
-        if not transacao.destino_id:
-            return "aprovada"
-        votos = db.query(Voto).filter_by(transacao_id=transacao.id).all()
-        votos_dict = {v.jogador_id: v.voto for v in votos}
+        # Fase 1: só o destinatário decide. Fase 2, depois do aceite: maioria dos demais, como nas outras.
+        resposta = votos.get(transacao.destino_id)
+        if resposta != "aprovado":
+            return "reprovada" if resposta else None
 
-        # Fase 1: destino ainda não votou
-        if transacao.destino_id not in votos_dict:
-            return None
-
-        if votos_dict[transacao.destino_id] == "reprovado":
-            return "reprovada"
-
-        # Fase 2: destino aceitou — verificar demais jogadores ativos
-        sala = db.query(Sala).filter_by(id=transacao.sala_id).first()
-        outros = [
-            j for j in sala.jogadores
-            if j.status == "ativo"
-            and j.id != transacao.origem_id
-            and j.id != transacao.destino_id
-        ]
-        if not outros:
-            return "aprovada"
-        for j in outros:
-            if j.id not in votos_dict:
-                return None
-            if votos_dict[j.id] == "reprovado":
-                return "reprovada"
+    votantes = _votantes(transacao, db)
+    if not votantes:
         return "aprovada"
 
-    sala = db.query(Sala).filter_by(id=transacao.sala_id).first()
-    votantes_ids = [
-        j.id for j in sala.jogadores
-        if j.status == "ativo"
-        and j.id != transacao.origem_id
-        and j.id != transacao.destino_id
-    ]
-    if not votantes_ids:
-        return "aprovada"
-
-    votos = db.query(Voto).filter_by(transacao_id=transacao.id).all()
-    reprovacoes = sum(1 for v in votos if v.voto == "reprovado")
-
-    maioria = (len(votantes_ids) // 2) + 1
-    if reprovacoes >= maioria:
+    dos_votantes = [votos[j.id] for j in votantes if j.id in votos]
+    if dos_votantes.count("reprovado") >= len(votantes) // 2 + 1:
         return "reprovada"
-
-    if len(votos) == len(votantes_ids):
+    if len(dos_votantes) == len(votantes):
         return "aprovada"
-
     return None
 
 
-async def _broadcast_resultado(sala_id: str, transacao_id: str, transacao_status: str, aviso: Optional[dict], falidos: list):
+def _motivo_recusa(transacao: Transacao, db: Session) -> str:
+    """Quem recusou, para mostrar aos jogadores."""
+    votos = _votos(transacao, db)
+    if transacao.tipo == "negociacao" and votos.get(transacao.destino_id) != "aprovado":
+        nome = transacao.destino.nome
+        return f"{nome} recusou a negociação" if transacao.destino_id in votos else f"{nome} não respondeu a tempo"
+    nomes = ", ".join(j.nome for j in _votantes(transacao, db) if votos.get(j.id) == "reprovado")
+    return f"{_rotulo(transacao)} reprovada pela maioria: {nomes}"
+
+
+def _rotulo(transacao: Transacao) -> str:
+    return "Negociação" if transacao.tipo == "negociacao" else "Transação"
+
+
+async def _broadcast_resultado(transacao: Transacao, aviso: Optional[dict], falidos: list, motivo: Optional[str] = None):
     """Faz broadcasts após resolução de transação."""
+    sala_id = transacao.sala_id
     for falido_id in falidos:
         await manager.broadcast(sala_id, {"tipo": "jogador_falido", "dados": {"jogador_id": falido_id}})
 
+    dados = {"transacao_id": transacao.id, "status": transacao.status}
+    if aviso and aviso.get("cancelada"):
+        motivo = f"{_rotulo(transacao)} cancelada: {aviso['motivo']}"
+    if motivo:
+        dados.update(motivo=motivo, origem_id=transacao.origem_id, destino_id=transacao.destino_id)
+    await manager.broadcast(sala_id, {"tipo": f"transacao_{transacao.status}", "dados": dados})
+
     if aviso and aviso.get("aviso"):
-        await manager.broadcast(sala_id, {"tipo": "transacao_reprovada", "dados": {"transacao_id": transacao_id}})
         await manager.broadcast(sala_id, {"tipo": "devedor_insolvente", "dados": aviso})
     elif aviso and aviso.get("liquidacao"):
-        await manager.broadcast(sala_id, {"tipo": "transacao_aprovada", "dados": {"transacao_id": transacao_id}})
         await manager.broadcast(sala_id, {"tipo": "liquidacao_forcada", "dados": aviso})
-    else:
-        await manager.broadcast(sala_id, {"tipo": f"transacao_{transacao_status}", "dados": {"transacao_id": transacao_id, "status": transacao_status}})
 
 
 @router.post("", status_code=201)
@@ -411,76 +372,64 @@ async def criar_transacao(body: TransacaoCreate, db: Session = Depends(get_db)):
     if body.tipo not in TIPOS_VALIDOS:
         raise HTTPException(status_code=400, detail="Tipo de transação inválido")
 
-    if body.tipo == "pagamento_banco":
-        host = db.query(Jogador).filter_by(id=sala.host_jogador_id).first()
-        if not host or host.session_token != body.session_token:
+    # Quem paga (origem), quem recebe (destino) e quanto. None = banco.
+    origem, destino, valor, descricao = jogador.id, None, body.valor, body.descricao
+    posse = regras.buscar_posse(db, body.sala_id, body.propriedade_id) if body.propriedade_id else None
+    if body.tipo not in ("transferencia", "pagamento_banco", "negociacao") and not posse:
+        raise HTTPException(status_code=400, detail="Escolha um imóvel desta partida. Se já escolheu, recarregue a página")
+
+    if body.tipo == "transferencia":
+        destino = body.destino_id
+    elif body.tipo == "pagamento_banco":
+        if sala.host_jogador_id != jogador.id:
             raise HTTPException(status_code=403, detail="Apenas o host pode solicitar pagamento ao banco")
         origem = body.origem_id_override
-        destino = None if body.origem_id_override else body.destino_id
-    elif body.tipo in ("hipoteca", "venda_casa"):
-        origem = None
-        destino = jogador.id
+        destino = None if origem else body.destino_id
+    elif body.tipo == "compra_propriedade":
+        valor = posse.propriedade.valor_compra
+    elif body.tipo == "recuperar_hipoteca":
+        valor = regras.valor_resgate(posse.propriedade)
+    elif body.tipo == "compra_casa":
+        valor = regras.valor_construcao(posse, body.quantidade, venda=False)
+    elif body.tipo == "venda_casa":
+        origem, destino = None, jogador.id
+        valor = regras.valor_construcao(posse, body.quantidade, venda=True)
+    elif body.tipo in ("hipoteca", "venda_banco"):
+        origem, destino = None, jogador.id
+        valor = posse.propriedade.valor_hipoteca
     elif body.tipo == "aluguel":
-        origem = body.destino_id
-        destino = jogador.id
-    elif body.tipo == "venda_banco":
-        if not body.propriedade_id:
-            raise HTTPException(status_code=400, detail="propriedade_id obrigatório para venda_banco")
-        posse_vb = db.query(PossePropriedade).filter_by(
-            sala_id=body.sala_id,
-            propriedade_id=body.propriedade_id,
-            jogador_id=jogador.id,
-        ).first()
-        if not posse_vb:
-            raise HTTPException(status_code=400, detail="Propriedade não pertence ao jogador")
-        if posse_vb.hipotecada or posse_vb.num_casas > 0 or posse_vb.tem_hotel:
-            raise HTTPException(status_code=400, detail="Venda benfeitorias e recupere hipoteca antes de vender ao banco")
-        origem = None
-        destino = jogador.id
+        if posse.propriedade.tipo == "acao" and body.soma_dados is None:
+            raise HTTPException(status_code=400, detail="Informe a soma dos dados")
+        origem, destino = body.destino_id, jogador.id
+        valor = regras.valor_aluguel(posse, body.soma_dados)
     elif body.tipo == "negociacao":
-        if not body.destino_id or not body.negociacao_dados:
-            raise HTTPException(status_code=400, detail="Negociação requer destino_id e negociacao_dados")
-        destino_jog = db.query(Jogador).filter_by(id=body.destino_id, sala_id=body.sala_id, status="ativo").first()
-        if not destino_jog:
-            raise HTTPException(status_code=400, detail="Jogador destino inválido")
-        # Valida propriedades enviadas pertencem ao proponente
-        for pid in (body.negociacao_dados.get("propriedades_enviadas") or []):
-            p = db.query(PossePropriedade).filter_by(sala_id=body.sala_id, propriedade_id=pid, jogador_id=jogador.id).first()
-            if not p:
-                raise HTTPException(status_code=400, detail=f"Propriedade {pid} não pertence a você")
-        # Valida propriedades recebidas pertencem ao destinatário
-        for pid in (body.negociacao_dados.get("propriedades_recebidas") or []):
-            p = db.query(PossePropriedade).filter_by(sala_id=body.sala_id, propriedade_id=pid, jogador_id=body.destino_id).first()
-            if not p:
-                raise HTTPException(status_code=400, detail=f"Propriedade {pid} não pertence ao destinatário")
-        origem = jogador.id
+        if not body.negociacao_dados:
+            raise HTTPException(status_code=400, detail="Negociação sem proposta")
         destino = body.destino_id
-        body = body.__class__(**{
-            **body.model_dump(),
-            "valor": body.negociacao_dados.get("dinheiro_enviado", 0),
-            "descricao": json.dumps(body.negociacao_dados),
-        })
-    else:
-        origem = jogador.id
-        destino = body.destino_id
+        valor = body.negociacao_dados.dinheiro_enviado
+        descricao = json.dumps(body.negociacao_dados.model_dump())
 
     transacao = Transacao(
         sala_id=body.sala_id,
         tipo=body.tipo,
-        valor=body.valor,
+        valor=valor,
+        quantidade=body.quantidade if body.tipo in ("compra_casa", "venda_casa") else None,
         origem_id=origem,
         destino_id=destino,
         propriedade_id=body.propriedade_id,
-        descricao=body.descricao,
+        descricao=descricao,
         status="pendente",
     )
+    erro = regras.validar(transacao, db)
+    if erro:
+        raise HTTPException(status_code=400, detail=erro)
 
     db.add(transacao)
     db.commit()
     db.refresh(transacao)
 
     if transacao.tipo == "negociacao":
-        # Para negociação, apenas o destinatário vota — sempre envia o WS de aprovacao_solicitada
+        # Na negociação o destinatário responde primeiro — sempre envia o WS de aprovacao_solicitada
         await manager.broadcast(body.sala_id, {
             "tipo": "aprovacao_solicitada",
             "dados": {
@@ -495,18 +444,12 @@ async def criar_transacao(body: TransacaoCreate, db: Session = Depends(get_db)):
             },
         })
     else:
-        votantes = [
-            j for j in sala.jogadores
-            if j.status == "ativo"
-            and j.id != transacao.origem_id
-            and j.id != transacao.destino_id
-        ]
-        if not votantes:
+        if not _votantes(transacao, db):
             transacao.status = "aprovada"
             transacao.resolvida_em = datetime.now(timezone.utc)
             falidos, aviso = _resolve_transacao(transacao, db)
             db.commit()
-            await _broadcast_resultado(body.sala_id, transacao.id, transacao.status, aviso, falidos)
+            await _broadcast_resultado(transacao, aviso, falidos)
             if falidos:
                 await _auto_encerrar_se_necessario(body.sala_id, db)
         else:
@@ -538,8 +481,8 @@ async def votar(transacao_id: str, body: VotoCreate, db: Session = Depends(get_d
     jogador = db.query(Jogador).filter_by(
         session_token=body.session_token, sala_id=transacao.sala_id
     ).first()
-    if not jogador:
-        raise HTTPException(status_code=403, detail="Sessão inválida")
+    if not jogador or jogador.status != "ativo":
+        raise HTTPException(status_code=403, detail="Jogador inativo ou sessão inválida")
     if transacao.tipo == "negociacao":
         if jogador.id == transacao.origem_id:
             raise HTTPException(status_code=400, detail="Você não pode votar na própria negociação")
@@ -567,6 +510,7 @@ async def votar(transacao_id: str, body: VotoCreate, db: Session = Depends(get_d
     resultado = _check_resultado_votos(transacao, db)
     falidos = []
     aviso = None
+    motivo = _motivo_recusa(transacao, db) if resultado == "reprovada" else None
     if resultado:
         transacao.status = resultado
         transacao.resolvida_em = datetime.now(timezone.utc)
@@ -583,7 +527,7 @@ async def votar(transacao_id: str, body: VotoCreate, db: Session = Depends(get_d
     )
 
     if resultado:
-        await _broadcast_resultado(transacao.sala_id, transacao_id, transacao.status, aviso, falidos)
+        await _broadcast_resultado(transacao, aviso, falidos, motivo)
         if falidos:
             await _auto_encerrar_se_necessario(transacao.sala_id, db)
     elif negociacao_fase2:
@@ -613,7 +557,21 @@ async def resolver_por_timeout(transacao_id: str, session_token: str, db: Sessio
     if not jogador:
         raise HTTPException(status_code=403, detail="Sessão inválida")
 
-    resultado = _check_resultado_votos(transacao, db) or "aprovada"
+    resultado = _check_resultado_votos(transacao, db)
+    if resultado is None:
+        # Silêncio dos outros aprova, mas o destinatário de uma negociação precisa aceitar.
+        aguardando_desde = transacao.criada_em
+        resultado = "aprovada"
+        if transacao.tipo == "negociacao":
+            aceite = db.query(Voto).filter_by(
+                transacao_id=transacao_id, jogador_id=transacao.destino_id
+            ).first()
+            if aceite:
+                aguardando_desde = aceite.criado_em
+            else:
+                resultado = "reprovada"
+        if not regras.passou(aguardando_desde, regras.PRAZO_VOTACAO):
+            return {"status": "pendente"}
     agora = datetime.now(timezone.utc)
 
     # UPDATE atômico para evitar race condition
@@ -628,6 +586,7 @@ async def resolver_por_timeout(transacao_id: str, session_token: str, db: Sessio
 
     falidos = []
     aviso = None
+    motivo = _motivo_recusa(transacao, db) if resultado == "reprovada" else None
     if resultado == "aprovada":
         transacao.status = resultado
         transacao.resolvida_em = agora
@@ -635,7 +594,7 @@ async def resolver_por_timeout(transacao_id: str, session_token: str, db: Sessio
 
     db.commit()
 
-    await _broadcast_resultado(transacao.sala_id, transacao_id, transacao.status, aviso, falidos)
+    await _broadcast_resultado(transacao, aviso, falidos, motivo)
     if falidos:
         await _auto_encerrar_se_necessario(transacao.sala_id, db)
     return {"status": transacao.status}
@@ -652,68 +611,17 @@ async def estornar(transacao_id: str, session_token: str, db: Session = Depends(
     if not host or host.session_token != session_token:
         raise HTTPException(status_code=403, detail="Apenas o host pode estornar")
 
-    if transacao.origem_id:
-        origem = db.query(Jogador).filter_by(id=transacao.origem_id).first()
-        if origem:
-            origem.saldo += transacao.valor
-            if origem.status == "falido" and origem.saldo > 0:
-                origem.status = "ativo"
+    if sala.status != "em_andamento":
+        raise HTTPException(status_code=400, detail="Partida não está em andamento")
+    if transacao.tipo == "estorno":
+        raise HTTPException(status_code=400, detail="Um estorno não pode ser estornado")
+    if transacao.tipo == "ajuste_host":
+        raise HTTPException(status_code=400, detail="Ajustes do host não são estornados; faça outro ajuste")
 
-    if transacao.destino_id:
-        destino = db.query(Jogador).filter_by(id=transacao.destino_id).first()
-        if destino:
-            destino.saldo -= transacao.valor
-
-    if transacao.propriedade_id:
-        posse = db.query(PossePropriedade).filter_by(
-            sala_id=transacao.sala_id,
-            propriedade_id=transacao.propriedade_id,
-        ).first()
-        sala_p = db.query(Sala).filter_by(id=transacao.sala_id).first()
-        if posse:
-            if transacao.tipo == "compra_propriedade":
-                posse.jogador_id = None
-            elif transacao.tipo == "venda_banco":
-                posse.jogador_id = transacao.destino_id
-            elif transacao.tipo == "hipoteca":
-                posse.hipotecada = False
-            elif transacao.tipo == "recuperar_hipoteca":
-                posse.hipotecada = True
-            elif transacao.tipo == "compra_casa" and sala_p:
-                prop = posse.propriedade if posse else None
-                if posse.tem_hotel:
-                    quantidade = 1
-                elif prop and prop.custo_casa and prop.custo_casa > 0:
-                    quantidade = max(1, round(transacao.valor / prop.custo_casa))
-                else:
-                    quantidade = 1
-                for _ in range(quantidade):
-                    if posse.tem_hotel:
-                        posse.tem_hotel = False
-                        posse.num_casas = 4
-                        sala_p.hoteis_disponiveis += 1
-                        sala_p.casas_disponiveis -= 4
-                    elif posse.num_casas > 0:
-                        posse.num_casas -= 1
-                        sala_p.casas_disponiveis += 1
-            elif transacao.tipo == "venda_casa" and sala_p:
-                prop = posse.propriedade if posse else None
-                if posse.num_casas == 4:
-                    quantidade = 1
-                elif prop and prop.custo_casa and prop.custo_casa > 0:
-                    half = prop.custo_casa // 2 or 1
-                    quantidade = max(1, round(transacao.valor / half))
-                else:
-                    quantidade = 1
-                for _ in range(quantidade):
-                    if posse.num_casas == 4:
-                        posse.tem_hotel = True
-                        posse.num_casas = 0
-                        sala_p.hoteis_disponiveis -= 1
-                        sala_p.casas_disponiveis += 4
-                    else:
-                        posse.num_casas += 1
-                        sala_p.casas_disponiveis -= 1
+    erro = regras.desfazer(transacao, db)
+    if erro:
+        raise HTTPException(status_code=400, detail=erro)
+    sala.ultima_atividade = datetime.now(timezone.utc)
 
     transacao.status = "estornada"
 
@@ -747,6 +655,10 @@ def listar_transacoes(sala_id: str, db: Session = Depends(get_db)):
         .limit(50)
         .all()
     )
+    pendentes = [t.id for t in transacoes if t.status == "pendente"]
+    votos = {}
+    for v in db.query(Voto).filter(Voto.transacao_id.in_(pendentes)).all():
+        votos.setdefault(v.transacao_id, {})[v.jogador_id] = v.voto
     return [
         {
             "id": t.id,
@@ -757,8 +669,9 @@ def listar_transacoes(sala_id: str, db: Session = Depends(get_db)):
             "propriedade_id": t.propriedade_id,
             "status": t.status,
             "descricao": t.descricao,
-            "criada_em": t.criada_em.isoformat(),
-            "resolvida_em": t.resolvida_em.isoformat() if t.resolvida_em else None,
+            "criada_em": regras.em_utc(t.criada_em).isoformat(),
+            "resolvida_em": regras.em_utc(t.resolvida_em).isoformat() if t.resolvida_em else None,
+            "votos": votos.get(t.id, {}),
         }
         for t in transacoes
     ]

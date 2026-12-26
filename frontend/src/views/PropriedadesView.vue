@@ -57,7 +57,13 @@
               <template v-else>Ação · dado × {{ formatMoney(p.propriedade.multiplicador_dado) }}</template>
             </span>
           </div>
-          <button class="pill-btn pill-ok" @click.stop="comprar(p)">Comprar</button>
+          <button
+            class="pill-btn pill-ok"
+            :disabled="jogador.saldo < p.propriedade.valor_compra"
+            @click.stop="comprar(p)"
+          >
+            {{ jogador.saldo < p.propriedade.valor_compra ? 'Sem saldo' : 'Comprar' }}
+          </button>
         </div>
       </div>
     </div>
@@ -126,10 +132,10 @@
 
           <button
             class="btn btn-purple"
-            :disabled="casasTarget === null || casasTarget === casasAtual"
+            :disabled="casasTarget === null || casasTarget === casasAtual || casasNetCusto > jogador.saldo"
             @click="confirmarCasas"
           >
-            Confirmar casas
+            {{ casasNetCusto > jogador.saldo ? 'Saldo insuficiente' : 'Confirmar casas' }}
           </button>
         </div>
 
@@ -247,70 +253,60 @@ const casasAtual = computed(() => {
   return detalhePosse.value.tem_hotel ? 5 : detalhePosse.value.num_casas
 })
 
+const HOTEL = 5
+
 const casasOpcoes = computed(() => {
   if (!detalhePosse.value) return []
   const p = detalhePosse.value.propriedade
   const atual = casasAtual.value
-  const sala = partida.sala
-  return [
-    { valor: 0, label: '0', aluguel: p.aluguel_sem_casa,  disponivel: atual !== 0 },
-    { valor: 1, label: '1', aluguel: p.aluguel_1_casa,    disponivel: atual !== 1 && (atual > 1 || (sala?.casas_disponiveis ?? 0) >= 1) },
-    { valor: 2, label: '2', aluguel: p.aluguel_2_casas,   disponivel: atual !== 2 && (atual > 2 || (sala?.casas_disponiveis ?? 0) >= (2 - atual)) },
-    { valor: 3, label: '3', aluguel: p.aluguel_3_casas,   disponivel: atual !== 3 && (atual > 3 || (sala?.casas_disponiveis ?? 0) >= (3 - atual)) },
-    { valor: 4, label: '4', aluguel: p.aluguel_4_casas,   disponivel: atual !== 4 && atual !== 5 && (atual > 4 || (sala?.casas_disponiveis ?? 0) >= (4 - atual)) },
-    { valor: 5, label: 'H',  aluguel: p.aluguel_hotel,    disponivel: atual === 4 || atual === 5 },
+  const alugueis = [
+    p.aluguel_sem_casa, p.aluguel_1_casa, p.aluguel_2_casas,
+    p.aluguel_3_casas, p.aluguel_4_casas, p.aluguel_hotel,
   ]
+  return alugueis.map((aluguel, valor) => ({
+    valor,
+    label: valor === HOTEL ? 'H' : String(valor),
+    aluguel,
+    disponivel: valor !== atual && (valor !== HOTEL || atual === 4),
+  }))
 })
 
+// Positivo = paga, negativo = recebe. O servidor faz a mesma conta ao criar a transação.
 const casasNetCusto = computed(() => {
   const p = detalhePosse.value?.propriedade
   if (!p || casasTarget.value === null) return 0
   const atual = casasAtual.value
   const target = casasTarget.value
-  if (atual === 4 && target === 5) return p.custo_hotel ?? p.custo_casa
-  if (atual === 5 && target === 4) return -Math.floor((p.custo_hotel ?? p.custo_casa) / 2)
-  if (target > atual) return (target - atual) * p.custo_casa
-  return (target - atual) * Math.floor(p.custo_casa / 2)
+  const custo = (nivel) => (nivel === HOTEL ? p.custo_hotel || p.custo_casa : p.custo_casa) || 0
+  let total = 0
+  for (let n = atual + 1; n <= target; n++) total += custo(n)
+  for (let n = target + 1; n <= atual; n++) total -= Math.floor(custo(n) / 2)
+  return total
 })
 
 const casasResumoAcao = computed(() => {
   const atual = casasAtual.value
   const target = casasTarget.value
-  if (atual === 5 && target === 4) return 'Vender hotel → 4 casas'
-  if (atual === 4 && target === 5) return 'Comprar hotel'
+  if (atual === HOTEL && target === 4) return 'Vender hotel → 4 casas'
+  if (atual === HOTEL) return `Vender hotel e ${4 - target} casa(s) · fica com ${target}`
+  if (target === HOTEL) return 'Comprar hotel'
   if (target > atual) return `Comprar ${target - atual} casa(s) · de ${atual} → ${target}`
   return `Vender ${atual - target} casa(s) · de ${atual} → ${target}`
 })
 
 async function confirmarCasas() {
   casasErro.value = ''
-  const atual = casasAtual.value
-  const target = casasTarget.value
   const p = detalhePosse.value
-  const prop = p.propriedade
-  const custo = casasNetCusto.value
-
+  const diferenca = casasTarget.value - casasAtual.value
   try {
-    if (target > atual || (atual === 4 && target === 5)) {
-      await api.post('/transacoes', {
-        sala_id: salaId.value,
-        session_token: jogador.sessionToken,
-        tipo: 'compra_casa',
-        valor: Math.abs(custo),
-        propriedade_id: p.propriedade_id,
-        descricao: casasResumoAcao.value + ` em ${prop.nome}`,
-      })
-    } else {
-      await api.post('/transacoes', {
-        sala_id: salaId.value,
-        session_token: jogador.sessionToken,
-        tipo: 'venda_casa',
-        valor: Math.abs(custo),
-        propriedade_id: p.propriedade_id,
-        descricao: casasResumoAcao.value + ` em ${prop.nome}`,
-      })
-    }
-    casasTarget.value = null
+    await api.post('/transacoes', {
+      sala_id: salaId.value,
+      session_token: jogador.sessionToken,
+      tipo: diferenca > 0 ? 'compra_casa' : 'venda_casa',
+      quantidade: Math.abs(diferenca),
+      propriedade_id: p.propriedade_id,
+      descricao: `${casasResumoAcao.value} em ${p.propriedade.nome}`,
+    })
     fecharDetalhe()
   } catch (e) {
     casasErro.value = e.message
@@ -435,6 +431,7 @@ onMounted(async () => {
 
 .pill-btn { background: rgba(255,255,255,.06); border: 1px solid rgba(255,255,255,.1); border-radius: 8px; padding: 6px 12px; font-size: 11px; font-weight: 700; font-family: 'Manrope', sans-serif; color: var(--text-2); cursor: pointer; white-space: nowrap; transition: all .15s; margin-right: 10px; }
 .pill-btn:hover { background: rgba(255,255,255,.1); }
+.pill-btn:disabled { opacity: .4; cursor: not-allowed; }
 .pill-ok { background: var(--green-dim); border-color: rgba(46,204,113,.2); color: var(--green); }
 
 .empty { font-size: 13px; text-align: center; padding: 32px 0; }

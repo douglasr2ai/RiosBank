@@ -21,18 +21,8 @@ def reconnect(body: ReconnectRequest, db: Session = Depends(get_db)):
     if jogador.status == "expulso":
         raise HTTPException(status_code=403, detail="Você foi expulso desta sala")
 
-    from routers.salas import _sala_info
-    return {
-        "sala": _sala_info(sala),
-        "jogador": {
-            "id": jogador.id,
-            "nome": jogador.nome,
-            "saldo": jogador.saldo,
-            "status": jogador.status,
-            "ordem_entrada": jogador.ordem_entrada,
-            "session_token": jogador.session_token,
-        },
-    }
+    from routers.salas import _sessao
+    return _sessao(sala, jogador)
 
 
 @router.get("/{jogador_id}")

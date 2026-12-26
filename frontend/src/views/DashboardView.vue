@@ -115,10 +115,7 @@
         <h3 class="modal-title">Transferir</h3>
         <div class="field">
           <label>Para quem?</label>
-          <select v-model="tForm.destino_id" style="padding-left:14px">
-            <option value="" disabled>Selecione o jogador</option>
-            <option v-for="j in outrosJogadores" :key="j.id" :value="j.id">{{ j.nome }}</option>
-          </select>
+          <CampoSelecao v-model="tForm.destino_id" :opcoes="opcoesJogadores" rotulo="Para quem?" placeholder="Selecione o jogador" />
         </div>
         <div class="field">
           <label>Valor (R$)</label>
@@ -140,12 +137,7 @@
 
         <div class="field">
           <label>Qual imóvel?</label>
-          <select v-model="aForm.posse_id" style="padding-left:14px" @change="onPosseSelecionada">
-            <option value="" disabled>Selecione o imóvel</option>
-            <option v-for="p in minhasPropriedades" :key="p.id" :value="p.id">
-              {{ p.propriedade.nome }}
-            </option>
-          </select>
+          <CampoSelecao v-model="aForm.posse_id" :opcoes="opcoesImoveis" rotulo="Qual imóvel?" placeholder="Selecione o imóvel" @change="onPosseSelecionada" />
         </div>
 
         <!-- Input de dados para ações -->
@@ -192,10 +184,7 @@
 
         <div class="field">
           <label>De quem cobrar?</label>
-          <select v-model="aForm.destino_id" style="padding-left:14px">
-            <option value="" disabled>Selecione o jogador</option>
-            <option v-for="j in outrosJogadores" :key="j.id" :value="j.id">{{ j.nome }}</option>
-          </select>
+          <CampoSelecao v-model="aForm.destino_id" :opcoes="opcoesJogadores" rotulo="De quem cobrar?" placeholder="Selecione o jogador" />
         </div>
 
         <div class="field" style="display:none">
@@ -223,6 +212,7 @@ import { usePartidaStore } from '../stores/partidaStore'
 import { useWsStore } from '../stores/wsStore'
 import { api } from '../stores/api'
 import BottomNav from '../components/BottomNav.vue'
+import CampoSelecao from '../components/CampoSelecao.vue'
 import NegociarModal from '../components/NegociarModal.vue'
 
 const route = useRoute()
@@ -244,6 +234,7 @@ const transacoes = computed(() => partida.transacoes)
 const ultimasTransacoes = computed(() => transacoes.value.filter(t => t.status === 'aprovada').slice(0, 4))
 const transacoesPendentes = computed(() => transacoes.value.filter(t => t.status === 'pendente'))
 const minhasPropriedades = computed(() => partida.posses.filter(p => p.jogador_id === jogador.id))
+const imoveisAlugaveis = computed(() => minhasPropriedades.value.filter(p => !p.hipotecada))
 
 const aPosseSelecionada = computed(() =>
   minhasPropriedades.value.find(p => p.id === aForm.value.posse_id) ?? null
@@ -279,6 +270,10 @@ function onSomaDados() {
 }
 const totalCasas = computed(() => minhasPropriedades.value.reduce((s, p) => s + p.num_casas, 0))
 const outrosJogadores = computed(() => partida.jogadoresAtivos.filter(j => j.id !== jogador.id))
+const opcoesJogadores = computed(() => outrosJogadores.value.map(j => ({ valor: j.id, texto: j.nome })))
+const opcoesImoveis = computed(() => imoveisAlugaveis.value.map(p => ({
+  valor: p.id, texto: p.propriedade.nome, cor: p.propriedade.cor_hex,
+})))
 
 const rankingOrdenado = computed(() =>
   [...partida.jogadoresAtivos].sort((a, b) => b.saldo - a.saldo)
@@ -393,6 +388,8 @@ async function enviarAluguel() {
       session_token: jogador.sessionToken,
       tipo: 'aluguel',
       valor,
+      propriedade_id: aPosseSelecionada.value.propriedade_id,
+      soma_dados: isAcao.value ? Number(aForm.value.soma_dados) : undefined,
       destino_id: aForm.value.destino_id,
       descricao,
     })
@@ -539,6 +536,7 @@ onMounted(async () => {
 .modal-sheet {
   width: 100%; max-width: 480px;
   border-radius: 24px 24px 0 0; padding: 16px 20px 40px;
+  max-height: 92dvh; overflow-y: auto;
   display: flex; flex-direction: column; gap: 14px;
 }
 .sheet-handle {

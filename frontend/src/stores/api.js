@@ -8,7 +8,8 @@ async function request(method, path, body) {
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }))
-    throw new Error(err.detail || 'Erro na requisição')
+    const detalhe = typeof err.detail === 'string' ? err.detail : null
+    throw Object.assign(new Error(detalhe || 'Erro na requisição'), { status: res.status })
   }
   return res.json()
 }

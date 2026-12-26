@@ -2,12 +2,18 @@ import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import { api } from './api'
 
+// Votações mais antigas que isso são restos de sessões interrompidas; não reabre.
+const VOTACAO_RECENTE_MS = 2 * 60 * 1000
+
 export const usePartidaStore = defineStore('partida', () => {
   const sala = ref(null)
   const jogadores = ref([])
   const posses = ref([])
   const transacoes = ref([])
-  const aprovacaoPendente = ref(null)
+  // Fila de votações: a tela mostra uma por vez, na ordem em que chegaram
+  const aprovacoes = ref([])
+  const aprovacaoPendente = computed(() => aprovacoes.value[0] ?? null)
+  const resolvidas = new Set()
   const leilaoAtivo = ref(null)
   const insolvenciaAviso = ref(null)
   const liquidacaoInfo = ref(null)
@@ -63,27 +69,47 @@ export const usePartidaStore = defineStore('partida', () => {
     }
   }
 
-  function setAprovacaoPendente(dados) {
-    aprovacaoPendente.value = { ...dados, votos: {} }
+  function addAprovacao(dados) {
+    const id = dados.transacao_id
+    if (resolvidas.has(id) || aprovacoes.value.some(a => a.transacao_id === id)) return
+    aprovacoes.value.push({ votos: {}, ...dados })
   }
 
-  function registrarVoto(jogadorId, voto) {
-    if (aprovacaoPendente.value) {
-      aprovacaoPendente.value = {
-        ...aprovacaoPendente.value,
-        votos: { ...aprovacaoPendente.value.votos, [jogadorId]: voto },
-      }
-    }
+  function registrarVoto(transacaoId, jogadorId, voto) {
+    const a = aprovacoes.value.find(x => x.transacao_id === transacaoId)
+    if (a) a.votos = { ...a.votos, [jogadorId]: voto }
   }
 
   function marcarNegociacaoAceita(transacaoId) {
-    if (aprovacaoPendente.value?.transacao_id === transacaoId) {
-      aprovacaoPendente.value = { ...aprovacaoPendente.value, destinatario_aceitou: true }
-    }
+    const a = aprovacoes.value.find(x => x.transacao_id === transacaoId)
+    if (a) a.destinatario_aceitou = true
   }
 
-  function clearAprovacao() {
-    aprovacaoPendente.value = null
+  function removerAprovacao(transacaoId) {
+    resolvidas.add(transacaoId)
+    aprovacoes.value = aprovacoes.value.filter(a => a.transacao_id !== transacaoId)
+  }
+
+  // Recoloca na fila votações abertas enquanto este celular estava desconectado
+  function recuperarAprovacoes(lista) {
+    const abertas = lista.filter(t =>
+      t.status === 'pendente' && Date.now() - new Date(t.criada_em).getTime() < VOTACAO_RECENTE_MS
+    )
+    for (const t of abertas.reverse()) {
+      const negociacao = t.tipo === 'negociacao'
+      addAprovacao({
+        transacao_id: t.id,
+        tipo: t.tipo,
+        valor: t.valor,
+        origem_id: t.origem_id,
+        destino_id: t.destino_id,
+        propriedade_id: t.propriedade_id,
+        descricao: t.descricao,
+        negociacao_dados: negociacao ? JSON.parse(t.descricao || '{}') : null,
+        votos: t.votos || {},
+        destinatario_aceitou: negociacao && t.votos?.[t.destino_id] === 'aprovado',
+      })
+    }
   }
 
   function setLeilaoAtivo(dados) {
@@ -130,6 +156,7 @@ export const usePartidaStore = defineStore('partida', () => {
   async function carregarTransacoes(salaId) {
     const data = await api.get(`/transacoes/sala/${salaId}`)
     transacoes.value = data
+    recuperarAprovacoes(data)
   }
 
   function clear() {
@@ -137,17 +164,18 @@ export const usePartidaStore = defineStore('partida', () => {
     jogadores.value = []
     posses.value = []
     transacoes.value = []
-    aprovacaoPendente.value = null
+    aprovacoes.value = []
+    resolvidas.clear()
     leilaoAtivo.value = null
     insolvenciaAviso.value = null
     liquidacaoInfo.value = null
   }
 
   return {
-    sala, jogadores, posses, transacoes, aprovacaoPendente, leilaoAtivo,
+    sala, jogadores, posses, transacoes, aprovacoes, aprovacaoPendente, leilaoAtivo,
     insolvenciaAviso, liquidacaoInfo,
     jogadoresAtivos, possesDe, propriedadesDisponiveis,
-    setSala, addTransacao, updateJogador, upsertJogador, setAprovacaoPendente, registrarVoto, marcarNegociacaoAceita, clearAprovacao,
+    setSala, addTransacao, updateJogador, upsertJogador, addAprovacao, registrarVoto, marcarNegociacaoAceita, removerAprovacao,
     setLeilaoAtivo, clearLeilao, updatePosse,
     setInsolvenciaAviso, setLiquidacaoInfo, clearInsolvencia,
     carregarSala, carregarPropriedades, carregarTransacoes, clear,

@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { usePartidaStore } from './partidaStore'
 import { useJogadorStore } from './jogadorStore'
+import { useToastStore } from './toastStore'
 import router from '../router'
 
 function resolveWsBase() {
@@ -19,12 +20,25 @@ export const useWsStore = defineStore('ws', () => {
   const connected = ref(false)
   let ws = null
   let pingInterval = null
+  let reconnectTimer = null
   let salaId = null
 
-  function connect(sala_id, session_token) {
-    salaId = sala_id
-    if (ws) ws.close()
+  // Aposenta o socket atual. Sem tirar os handlers, o onclose dele agendaria uma reconexão,
+  // que fecharia o socket seguinte, e assim por diante sem parar.
+  function descartarSocket() {
+    clearInterval(pingInterval)
+    clearTimeout(reconnectTimer)
+    if (ws) {
+      ws.onopen = ws.onclose = ws.onmessage = null
+      ws.close()
+      ws = null
+    }
+    connected.value = false
+  }
 
+  function connect(sala_id, session_token) {
+    descartarSocket()
+    salaId = sala_id
     ws = new WebSocket(`${WS_BASE}/ws/${sala_id}/${session_token}`)
 
     ws.onopen = () => {
@@ -34,26 +48,31 @@ export const useWsStore = defineStore('ws', () => {
       }, 25_000)
       // Re-sincroniza estado ao (re)conectar para não perder eventos perdidos
       usePartidaStore().carregarSala(sala_id).catch(() => {})
+      usePartidaStore().carregarTransacoes(sala_id).catch(() => {})
     }
 
     ws.onclose = (e) => {
-      connected.value = false
-      clearInterval(pingInterval)
-      if (e.code === 4001) {
-        // Expulso
+      descartarSocket()
+      if (e.code === 4001 || e.code === 4003) {
+        // Expulso, ou a conta foi levada para outro aparelho pelo link do host
         useJogadorStore().clear()
+        usePartidaStore().clear()
+        salaId = null
+        if (e.code === 4003) useToastStore().add('Sua conta foi aberta em outro aparelho.')
         router.push({ name: 'entrar' })
         return
       }
       if (e.code === 4002) {
         // Partida encerrada
+        salaId = null
         return
       }
-      // Reconnect automático
-      setTimeout(() => {
-        const jogador = useJogadorStore()
-        if (jogador.sessionToken) connect(sala_id, jogador.sessionToken)
-      }, 3_000)
+      if (e.code === 4000) {
+        // Aberta em outra aba; esta reassume quando voltar a ser usada (visibilitychange)
+        useToastStore().add('Partida aberta em outra aba ou janela.')
+        return
+      }
+      reconnectTimer = setTimeout(reconectar, 3_000)
     }
 
     ws.onmessage = (event) => {
@@ -64,11 +83,37 @@ export const useWsStore = defineStore('ws', () => {
     }
   }
 
+  function reconectar() {
+    const { sessionToken } = useJogadorStore()
+    if (salaId && sessionToken) connect(salaId, sessionToken)
+  }
+
+  // Ao desbloquear o celular ou voltar para a aba, não espera o próximo ciclo
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && !ws) reconectar()
+  })
+
   function disconnect() {
-    clearInterval(pingInterval)
-    ws?.close()
-    ws = null
-    connected.value = false
+    descartarSocket()
+    salaId = null
+  }
+
+  async function recarregar() {
+    if (!salaId) return
+    const partida = usePartidaStore()
+    const jogador = useJogadorStore()
+    await partida.carregarSala(salaId)
+    await Promise.all([
+      partida.carregarPropriedades(salaId),
+      partida.carregarTransacoes(salaId),
+    ])
+    const eu = partida.jogadores.find(j => j.id === jogador.id)
+    if (!eu) return
+    jogador.updateSaldo(eu.saldo)
+    jogador.updateStatus(eu.status)
+    if (eu.status === 'ativo' && router.currentRoute.value.name === 'espectador') {
+      router.push({ name: 'dashboard', params: { salaId } }) // o host trouxe de volta
+    }
   }
 
   async function handleMessage(msg) {
@@ -105,11 +150,11 @@ export const useWsStore = defineStore('ws', () => {
         break
 
       case 'aprovacao_solicitada':
-        partida.setAprovacaoPendente(msg.dados)
+        partida.addAprovacao(msg.dados)
         break
 
       case 'transacao_voto_registrado':
-        partida.registrarVoto(msg.dados.jogador_id, msg.dados.voto)
+        partida.registrarVoto(msg.dados.transacao_id, msg.dados.jogador_id, msg.dados.voto)
         break
 
       case 'negociacao_destinatario_aceitou':
@@ -127,18 +172,21 @@ export const useWsStore = defineStore('ws', () => {
       case 'transacao_aprovada':
       case 'transacao_reprovada':
       case 'transacao_estornada': {
-        partida.clearAprovacao()
-        if (salaId) {
-          await partida.carregarSala(salaId)
-          await Promise.all([
-            partida.carregarPropriedades(salaId),
-            partida.carregarTransacoes(salaId),
-          ])
-          const meuJogador = partida.jogadores.find(j => j.id === jogador.id)
-          if (meuJogador) jogador.updateSaldo(meuJogador.saldo)
+        partida.removerAprovacao(msg.dados.transacao_id)
+        if (msg.dados.motivo) {
+          // Quem fez parte da transação tem mais tempo para ler
+          const envolvido = [msg.dados.origem_id, msg.dados.destino_id].includes(jogador.id)
+          useToastStore().add(msg.dados.motivo, 'error', envolvido ? 8000 : 3500)
         }
+        await recarregar()
         break
       }
+
+      case 'ajuste_host':
+        // O host já vê o resultado no painel, e o aviso cobriria os botões dele
+        if (partida.sala?.host_jogador_id !== jogador.id) useToastStore().add(msg.dados.descricao, 'info', 5000)
+        await recarregar()
+        break
 
       case 'jogador_falido':
         partida.updateJogador(msg.dados.jogador_id, { status: 'falido' })
@@ -154,15 +202,7 @@ export const useWsStore = defineStore('ws', () => {
 
       case 'liquidacao_forcada':
         partida.setLiquidacaoInfo(msg.dados)
-        if (salaId) {
-          await partida.carregarSala(salaId)
-          await Promise.all([
-            partida.carregarPropriedades(salaId),
-            partida.carregarTransacoes(salaId),
-          ])
-          const meuJogador = partida.jogadores.find(j => j.id === jogador.id)
-          if (meuJogador) jogador.updateSaldo(meuJogador.saldo)
-        }
+        await recarregar()
         break
 
       case 'leilao_iniciado':
@@ -179,15 +219,8 @@ export const useWsStore = defineStore('ws', () => {
 
       case 'leilao_encerrado':
         partida.clearLeilao()
-        if (salaId) {
-          await partida.carregarSala(salaId)
-          await Promise.all([
-            partida.carregarPropriedades(salaId),
-            partida.carregarTransacoes(salaId),
-          ])
-          const meuJogador = partida.jogadores.find(j => j.id === jogador.id)
-          if (meuJogador) jogador.updateSaldo(meuJogador.saldo)
-        }
+        if (msg.dados.motivo) useToastStore().add(`Leilão cancelado: ${msg.dados.motivo}`)
+        await recarregar()
         break
 
       case 'partida_encerrada':

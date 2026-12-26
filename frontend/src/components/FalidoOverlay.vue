@@ -39,6 +39,9 @@
       <!-- Rodapé -->
       <div class="footer">
         <p class="footer-hint">Você pode acompanhar o jogo até o encerramento.</p>
+        <button v-if="isHost" class="btn btn-green" @click="router.push({ name: 'host', params: { salaId: partida.sala.id } })">
+          Abrir o painel do host
+        </button>
         <button class="btn-sair" @click="sair">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" style="width:16px;height:16px">
             <path d="M9 21H5a2 2 0 01-2-2V5a2 2 0 012-2h4"/>
@@ -54,19 +57,22 @@
 
 <script setup>
 import { computed } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { useJogadorStore } from '../stores/jogadorStore'
 import { usePartidaStore } from '../stores/partidaStore'
 import { useWsStore } from '../stores/wsStore'
 import { api } from '../stores/api'
 
 const router = useRouter()
+const route = useRoute()
 const jogador = useJogadorStore()
 const partida = usePartidaStore()
 const ws = useWsStore()
 
+const isHost = computed(() => partida.sala?.host_jogador_id === jogador.id)
+
 const visivel = computed(() =>
-  jogador.isFalido && partida.sala?.status === 'em_andamento'
+  jogador.isFalido && partida.sala?.status === 'em_andamento' && !(isHost.value && route.name === 'host')
 )
 
 const ultimasTransacoes = computed(() =>
